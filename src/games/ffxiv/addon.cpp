@@ -7,7 +7,11 @@
 
 #define DEBUG_LEVEL_0
 
+#include <d3d11.h>
+#include <wrl/client.h>
+
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include <deps/imgui/imgui.h>
@@ -17,6 +21,7 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
 #include "./dalamud_overlay.hpp"
 #include "./shared.h"
@@ -535,14 +540,68 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
   cmd_list->end_render_pass();
 
   cmd_list->barrier(back_buffer_resource, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
-  if (dalamud_overlay_active) {
-    dalamud::BeginPresent(cmd_list, swapchain, back_buffer_resource.handle, shader_injection.toneMapUINits);
-  }
 }
 
-void OnPresentStateReset(reshade::api::command_queue*, reshade::api::swapchain* swapchain, const reshade::api::rect*,
+namespace {
+
+// HDR10 renders into an FP16 clone. Add-ons that save the application's RTV
+// and restore it before drawing the HUD would otherwise bypass the clone.
+void OnBindHdr10Target(reshade::api::command_list* cmd_list, uint32_t count,
+                       const reshade::api::resource_view* rtvs, reshade::api::resource_view) {
+  using Microsoft::WRL::ComPtr;
+  if (count != 1 || !rtvs || !rtvs[0].handle) return;
+  reshade::api::resource_view clone = {};
+  renodx::utils::resource::GetResourceViewInfo(rtvs[0], [&](const auto& info) {
+    if (info.is_swap_chain && !info.is_clone && !info.destroyed && info.clone_enabled) {
+      clone = info.clone;
+    }
+  });
+  if (!clone.handle || clone.handle == rtvs[0].handle) return;
+  auto* device = cmd_list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d11) return;
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+
+  // An earlier callback may already have selected a different target.
+  ComPtr<ID3D11RenderTargetView> target;
+  ComPtr<ID3D11DepthStencilView> depth;
+  context->OMGetRenderTargets(1, &target, &depth);
+  if (reinterpret_cast<uint64_t>(target.Get()) != clone.handle) return;
+
+  // ReShade stores its D3D11Device on the native device. Rebind through
+  // the application context so observers see the actual target. The clone
+  // itself has no clone, so the nested bind terminates here.
+  constexpr GUID RESHADE_D3D11_DEVICE = {0x72299288, 0x2c68, 0x4ad8, {0x94, 0x5d, 0x2b, 0xfb, 0x5a, 0xa9, 0xc6, 0x09}};
+  auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
+  IUnknown* proxy = nullptr;
+  UINT size = sizeof(proxy);
+  if (FAILED(native->GetPrivateData(RESHADE_D3D11_DEVICE, &size, &proxy)) || size != sizeof(proxy) || !proxy) return;
+  ComPtr<ID3D11Device> wrapped;
+  if (FAILED(proxy->QueryInterface(IID_PPV_ARGS(&wrapped))) || wrapped.Get() == native) return;
+  ComPtr<ID3D11DeviceContext> immediate;
+  wrapped->GetImmediateContext(&immediate);
+  immediate->OMSetRenderTargets(1, target.GetAddressOf(), depth.Get());
+}
+
+void OnInitHdr10Device(reshade::api::device* device) {
+  if (device->get_api() != reshade::api::device_api::d3d11) return;
+  // Register after the other add-ons have installed their target tracking.
+  static std::once_flag once;
+  std::call_once(once, [] {
+    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindHdr10Target);
+  });
+}
+
+}  // namespace
+
+void OnPresentStateReset(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, const reshade::api::rect*,
                          const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
-  if (active_output_mode < 0.5f && renodx::mods::swapchain::IsAuxiliaryWindow(swapchain->get_hwnd())) return;
+  if (renodx::mods::swapchain::IsAuxiliaryWindow(swapchain->get_hwnd())) return;
+  if (dalamud_overlay_active) {
+    auto* cmd_list = queue->get_immediate_command_list();
+    const auto back_buffer = swapchain->get_current_back_buffer();
+    dalamud::BeginPresent(cmd_list, swapchain, back_buffer.handle, shader_injection.toneMapUINits);
+  }
   track_next_copy = false;
   shader_injection.copyTracker = 0;
 }
@@ -562,7 +621,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       renodx::mods::swapchain::SetUseHDR10(use_hdr10);
       // FFXIV presents to a game HWND. Let detached overlay surfaces keep their own DXGI flags.
-      renodx::mods::swapchain::ignore_auxiliary_windows = !use_hdr10;
+      renodx::mods::swapchain::ignore_auxiliary_windows = true;
       if (use_hdr10) {
         renodx::mods::swapchain::use_resource_cloning = true;
         renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
@@ -584,8 +643,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           .new_format = reshade::api::format::r16g16b16a16_float,
       });
 
-      if (!use_hdr10) {
-        dalamud_overlay_active = dalamud::Use(fdw_reason);
+      dalamud_overlay_active = dalamud::Use(fdw_reason);
+      if (use_hdr10) {
+        reshade::register_event<reshade::addon_event::init_device>(OnInitHdr10Device);
+      } else {
         reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
         reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
@@ -597,10 +658,13 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       break;
     }
     case DLL_PROCESS_DETACH:
-      if (active_output_mode < 0.5f) {
-        if (dalamud_overlay_active) {
-          dalamud::Use(fdw_reason);
-        }
+      if (dalamud_overlay_active) {
+        dalamud::Use(fdw_reason);
+      }
+      if (active_output_mode >= 0.5f) {
+        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindHdr10Target);
+        reshade::unregister_event<reshade::addon_event::init_device>(OnInitHdr10Device);
+      } else {
         reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
         reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
