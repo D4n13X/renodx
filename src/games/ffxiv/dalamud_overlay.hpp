@@ -19,6 +19,7 @@
 
 #include "../../utils/hash.hpp"
 #include "../../utils/minhook.hpp"
+#include "./dalamud_hdr10.hpp"
 
 namespace renodx::games::ffxiv::dalamud {
 
@@ -39,7 +40,7 @@ constexpr size_t COPY_SUBRESOURCE_REGION_SLOT = 46;
 constexpr uint32_t STOCK_SHADER_CRC = 0xE95DEEC4;  // Dalamud 15.0.4.3
 constexpr size_t STOCK_SHADER_SIZE = 740;
 constexpr GUID STOCK_SHADER_TAG = {0x8ac7451f, 0x7d35, 0x4691, {0xa2, 0xd4, 0x37, 0xb5, 0xaa, 0x00, 0x40, 0x2d}};
-constexpr GUID SCRGB_COPY_TAG = {0x20eef077, 0x3cde, 0x4259, {0x80, 0xde, 0x04, 0xde, 0x2c, 0x42, 0x9b, 0xae}};
+constexpr GUID HDR_COPY_TAG = {0x20eef077, 0x3cde, 0x4259, {0x80, 0xde, 0x04, 0xde, 0x2c, 0x42, 0x9b, 0xae}};
 // ReShade records SetColorSpace1 on the native swapchain under SKID_SwapChainColorSpace.
 constexpr GUID SWAPCHAIN_COLOR_SPACE = {0x018b57e4, 0x1493, 0x4953, {0xad, 0xf2, 0xde, 0x6d, 0x99, 0xcc, 0x05, 0xe5}};
 
@@ -50,6 +51,7 @@ struct __declspec(uuid("F6E65759-935D-493A-B008-236E34B50C4C")) DeviceResources 
   ComPtr<ID3D11ShaderResourceView> main_white;
   ComPtr<ID3D11ShaderResourceView> detached_white;
   float applied_white_nits = -1.f;
+  Hdr10Layer hdr10;
 };
 
 struct Overlay {
@@ -57,7 +59,7 @@ struct Overlay {
   DeviceResources* resources = nullptr;
   uint64_t back_buffer = 0;
   uint64_t swapchain = 0;
-  bool linear_back_buffer = false;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_CUSTOM;
 };
 
 static CreatePixelShader create_pixel_shader = nullptr;
@@ -92,7 +94,7 @@ static HRESULT STDMETHODCALLTYPE TagStockShader(
     const uint32_t tag = 1;
     if (SUCCEEDED((*shader)->SetPrivateData(STOCK_SHADER_TAG, sizeof(tag), &tag))
         && !stock_shader_seen.exchange(true)) {
-      reshade::log::message(reshade::log::level::info, "Dalamud scRGB: recognized the stock pixel shader");
+      reshade::log::message(reshade::log::level::info, "Dalamud HDR: recognized the stock pixel shader");
     }
   }
   return result;
@@ -102,20 +104,24 @@ static void STDMETHODCALLTYPE CopyOverlayTexture(ID3D11DeviceContext* context, I
                                                  UINT destination_subresource, UINT x, UINT y, UINT z,
                                                  ID3D11Resource* source, UINT source_subresource, const D3D11_BOX* box) {
   copy_subresource_region(context, destination, destination_subresource, x, y, z, source, source_subresource, box);
-  if (context == overlay.context && overlay.linear_back_buffer && destination && source_subresource == 0
+  if (context == overlay.context && destination && source_subresource == 0
+      && (overlay.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+          || overlay.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
       && overlay.back_buffer == reinterpret_cast<uint64_t>(source)) {
-    // Dalamud's viewport texture API copies the FP16 back buffer before drawing its UI.
+    // Dalamud's viewport texture API copies the HDR back buffer before drawing its UI.
     const uint32_t tag = 1;
-    destination->SetPrivateData(SCRGB_COPY_TAG, sizeof(tag), &tag);
+    destination->SetPrivateData(HDR_COPY_TAG, sizeof(tag), &tag);
   }
 }
 
-static bool IsScRgb(IDXGISwapChain* chain, bool default_linear) {
+static DXGI_COLOR_SPACE_TYPE GetColorSpace(IDXGISwapChain* chain, DXGI_COLOR_SPACE_TYPE fallback = DXGI_COLOR_SPACE_CUSTOM) {
+  if (!chain) return DXGI_COLOR_SPACE_CUSTOM;
   DXGI_COLOR_SPACE_TYPE color_space = {};
   UINT size = sizeof(color_space);
   const HRESULT result = chain->GetPrivateData(SWAPCHAIN_COLOR_SPACE, &size, &color_space);
-  if (result == DXGI_ERROR_NOT_FOUND) return default_linear;
-  return SUCCEEDED(result) && size == sizeof(color_space) && color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  if (result == DXGI_ERROR_NOT_FOUND) return fallback;
+  if (FAILED(result) || size != sizeof(color_space)) return DXGI_COLOR_SPACE_CUSTOM;
+  return color_space;
 }
 
 static bool HasTag(ID3D11DeviceChild* object, const GUID& key) {
@@ -127,6 +133,10 @@ static bool HasTag(ID3D11DeviceChild* object, const GUID& key) {
 static void STDMETHODCALLTYPE BindOverlayTexture(ID3D11DeviceContext* context, UINT start, UINT count,
                                                  ID3D11ShaderResourceView* const* views) {
   // Dalamud binds one t0 per ImGui command and restores all PS resources at the end of the pass.
+  if (context == overlay.context && overlay.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && start == 0
+      && (count == D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT || (count == 1 && views && !views[0]))) {
+    overlay.resources->hdr10.Finish(context);
+  }
   if (context != overlay.context || start != 0 || count != 1 || !views || !views[0]) {
     set_shader_resources(context, start, count, views);
     return;
@@ -135,7 +145,10 @@ static void STDMETHODCALLTYPE BindOverlayTexture(ID3D11DeviceContext* context, U
   auto* resources = overlay.resources;
   ComPtr<ID3D11PixelShader> shader;
   context->PSGetShader(&shader, nullptr, nullptr);
-  const bool corrected = shader.Get() == resources->srgb_input.Get() || shader.Get() == resources->linear_input.Get();
+  auto& hdr10 = resources->hdr10;
+  const bool corrected = shader.Get() == hdr10.pq_input.Get()
+                         || shader.Get() == resources->srgb_input.Get()
+                         || shader.Get() == resources->linear_input.Get();
   if (!shader || (!corrected && !HasTag(shader.Get(), STOCK_SHADER_TAG))) {
     set_shader_resources(context, start, count, views);
     return;
@@ -147,16 +160,24 @@ static void STDMETHODCALLTYPE BindOverlayTexture(ID3D11DeviceContext* context, U
   if (target) {
     target->GetDesc(&target_desc);
   }
-  if (target_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+  const bool pq = overlay.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                  && target_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+  if (!pq && target_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
     set_shader_resources(context, start, count, views);
     return;
   }
 
   ComPtr<ID3D11Resource> resource;
   target->GetResource(&resource);
-  const bool main = reinterpret_cast<uint64_t>(resource.Get()) == overlay.back_buffer;
-  if (main) {
-    if (!overlay.linear_back_buffer) {
+  const bool layer = hdr10.output && target.Get() == hdr10.layer_target.Get();
+  const bool main = layer || reinterpret_cast<uint64_t>(resource.Get()) == overlay.back_buffer;
+  if (pq) {
+    if (!main || !hdr10.Begin(context, target.Get())) {
+      set_shader_resources(context, start, count, views);
+      return;
+    }
+  } else if (main) {
+    if (!layer && overlay.color_space != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
       set_shader_resources(context, start, count, views);
       return;
     }
@@ -169,7 +190,7 @@ static void STDMETHODCALLTYPE BindOverlayTexture(ID3D11DeviceContext* context, U
     if (FAILED(resource.As(&surface)) || FAILED(surface->GetParent(IID_PPV_ARGS(&chain)))
         || SUCCEEDED(chain->GetHwnd(&window)) || FAILED(chain->GetDesc1(&desc))
         || desc.Format != target_desc.Format || desc.AlphaMode != DXGI_ALPHA_MODE_PREMULTIPLIED
-        || !IsScRgb(chain.Get(), true)) {
+        || GetColorSpace(chain.Get(), DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
       set_shader_resources(context, start, count, views);
       return;
     }
@@ -189,12 +210,16 @@ static void STDMETHODCALLTYPE BindOverlayTexture(ID3D11DeviceContext* context, U
     case DXGI_FORMAT_BC7_UNORM_SRGB:
       replacement = resources->linear_input.Get();
       break;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
     case DXGI_FORMAT_R16G16B16A16_FLOAT: {
       ComPtr<ID3D11Resource> texture;
       views[0]->GetResource(&texture);
-      viewport_copy = HasTag(texture.Get(), SCRGB_COPY_TAG);
-      if (viewport_copy) {
-        replacement = resources->linear_input.Get();
+      auto* decoder = (input.Format == DXGI_FORMAT_R10G10B10A2_UNORM
+                           ? hdr10.pq_input.Get()
+                           : resources->linear_input.Get());
+      if (decoder && HasTag(texture.Get(), HDR_COPY_TAG)) {
+        viewport_copy = true;
+        replacement = decoder;
       }
       break;
     }
@@ -202,7 +227,7 @@ static void STDMETHODCALLTYPE BindOverlayTexture(ID3D11DeviceContext* context, U
       break;
   }
 
-  // Viewport copies already carry absolute scRGB brightness. Detached windows use neutral SDR white.
+  // Viewport copies already carry absolute HDR brightness. Detached windows use neutral SDR white.
   auto* white = (main && !viewport_copy ? resources->main_white.Get() : resources->detached_white.Get());
   if (shader.Get() != replacement) {
     context->PSSetShader(replacement, nullptr, 0);
@@ -213,12 +238,12 @@ static void STDMETHODCALLTYPE BindOverlayTexture(ID3D11DeviceContext* context, U
   const unsigned flag = (main ? 1u : 2u);
   if (!(logged_targets.load(std::memory_order_relaxed) & flag) && !(logged_targets.fetch_or(flag) & flag)) {
     reshade::log::message(reshade::log::level::info, main
-                                                         ? "Dalamud scRGB: corrected the main HDR overlay"
-                                                         : "Dalamud scRGB: corrected a detached composition overlay at neutral SDR white");
+                                                         ? "Dalamud HDR: corrected the main HDR overlay"
+                                                         : "Dalamud HDR: corrected a detached composition overlay at neutral SDR white");
   }
   if (viewport_copy && !(logged_targets.load(std::memory_order_relaxed) & 4u)
       && !(logged_targets.fetch_or(4u) & 4u)) {
-    reshade::log::message(reshade::log::level::info, "Dalamud scRGB: preserved HDR colors in a viewport capture texture");
+    reshade::log::message(reshade::log::level::info, "Dalamud HDR: preserved HDR colors in a viewport capture texture");
   }
 }
 
@@ -227,7 +252,7 @@ static void OnInitDevice(reshade::api::device* device) {
   auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
   std::call_once(create_hook_once, [native] {
     if (!InstallHook(native, CREATE_PIXEL_SHADER_SLOT, TagStockShader, &create_pixel_shader)) {
-      reshade::log::message(reshade::log::level::error, "Dalamud scRGB: could not install the shader creation hook");
+      reshade::log::message(reshade::log::level::error, "Dalamud HDR: could not install the shader creation hook");
     }
   });
 
@@ -246,14 +271,14 @@ static void OnInitDevice(reshade::api::device* device) {
       || FAILED(native->CreatePixelShader(__dalamud_overlay_linear.data(), __dalamud_overlay_linear.size(), nullptr, &resources->linear_input))
       || FAILED(native->CreateTexture1D(&desc, nullptr, &resources->main_white_texture))
       || FAILED(native->CreateShaderResourceView(resources->main_white_texture.Get(), nullptr, &resources->main_white))) {
-    reshade::log::message(reshade::log::level::error, "Dalamud scRGB: could not create the overlay shaders and HDR white texture");
+    reshade::log::message(reshade::log::level::error, "Dalamud HDR: could not create the overlay shaders and HDR white texture");
     return;
   }
   desc.Usage = D3D11_USAGE_IMMUTABLE;
   ComPtr<ID3D11Texture1D> detached_white_texture;
   if (FAILED(native->CreateTexture1D(&desc, &neutral_white_data, &detached_white_texture))
       || FAILED(native->CreateShaderResourceView(detached_white_texture.Get(), nullptr, &resources->detached_white))) {
-    reshade::log::message(reshade::log::level::error, "Dalamud scRGB: could not create the SDR white texture");
+    reshade::log::message(reshade::log::level::error, "Dalamud HDR: could not create the SDR white texture");
   }
 }
 
@@ -268,16 +293,18 @@ static void OnDestroyDevice(reshade::api::device* device) {
 static void InstallContextHooks(ID3D11DeviceContext* context) {
   std::call_once(context_hook_once, [context] {
     if (!InstallHook(context, PS_SET_SHADER_RESOURCES_SLOT, BindOverlayTexture, &set_shader_resources)) {
-      reshade::log::message(reshade::log::level::error, "Dalamud scRGB: could not install the pixel shader resource hook");
+      reshade::log::message(reshade::log::level::error, "Dalamud HDR: could not install the pixel shader resource hook");
     }
     if (!InstallHook(context, COPY_SUBRESOURCE_REGION_SLOT, CopyOverlayTexture, &copy_subresource_region)) {
-      reshade::log::message(reshade::log::level::error, "Dalamud scRGB: could not track viewport capture textures");
+      reshade::log::message(reshade::log::level::error, "Dalamud HDR: could not track viewport capture textures");
     }
   });
 }
 
 static void OnFinishPresent(reshade::api::command_queue*, reshade::api::swapchain* swapchain) {
   if (!overlay.context || swapchain->get_native() != overlay.swapchain) return;
+  // Drop any unfinished pass before a possible resize.
+  overlay.resources->hdr10.output.Reset();
   // Default Dalamud draws during native Present. Resolve the context methods after
   // ReShade releases its multithread lock, which can change the D3D11 entry points.
   InstallContextHooks(overlay.context);
@@ -305,7 +332,7 @@ static void BeginPresent(reshade::api::command_list* cmd_list, reshade::api::swa
              .resources = resources,
              .back_buffer = back_buffer,
              .swapchain = swapchain->get_native(),
-             .linear_back_buffer = native && IsScRgb(native, false)};
+             .color_space = GetColorSpace(native)};
 }
 
 static bool Use(DWORD reason) {
