@@ -7,6 +7,9 @@
 
 #define DEBUG_LEVEL_0
 
+#include <cstdint>
+#include <vector>
+
 #include <deps/imgui/imgui.h>
 #include <include/reshade.hpp>
 
@@ -15,6 +18,7 @@
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
 #include "../../utils/settings.hpp"
+#include "./dalamud_overlay.hpp"
 #include "./shared.h"
 
 ShaderInjectData shader_injection;
@@ -35,8 +39,11 @@ bool copy_on_replace(reshade::api::command_list* cmd_list) {
 
 namespace {
 
+namespace dalamud = renodx::games::ffxiv::dalamud;
+
 renodx::utils::settings::Setting* output_mode_setting = nullptr;
 float active_output_mode = 0.f;
+bool dalamud_overlay_active = false;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
     CustomShaderEntry(0x27EBC404),
@@ -311,15 +318,16 @@ void OnPresetOff() {
 extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Final Fantasy XIV Online";
 
-struct __declspec(uuid("1228220F-364A-46A2-BB29-1CCE591A018A")) DeviceData {
-  reshade::api::effect_runtime* main_runtime = nullptr;
-  std::atomic_bool rendered_effects = false;
-  std::vector<reshade::api::resource_view> swapchain_rtvs;
+struct __declspec(uuid("EA2154A9-7F5E-4AFF-8B68-87E1DDC7FE86")) DeviceData {
   reshade::api::pipeline final_pipeline = {};
+  reshade::api::pipeline_layout final_layout = {};
+};
+
+struct __declspec(uuid("3EC2A492-53CA-4B58-AEBE-42AB55649A06")) SwapchainData {
+  std::vector<reshade::api::resource_view> swapchain_rtvs;
   reshade::api::resource final_texture = {};
   reshade::api::resource_view final_texture_view = {};
   reshade::api::sampler final_texture_sampler = {};
-  reshade::api::pipeline_layout final_layout = {};
 };
 
 constexpr reshade::api::pipeline_layout PIPELINE_LAYOUT{0};
@@ -400,15 +408,50 @@ void OnDestroyDevice(reshade::api::device* device) {
   device->destroy_private_data<DeviceData>();
 }
 
-void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
-  auto device = swapchain->get_device();
-  auto* data = device->get_private_data<DeviceData>();
+void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  auto* data = swapchain->get_private_data<SwapchainData>();
+  if (data == nullptr) return;
 
-  for (int i = 0; i < swapchain->get_back_buffer_count(); ++i) {
+  auto device = swapchain->get_device();
+  for (const auto& rtv : data->swapchain_rtvs) {
+    if (rtv.handle != 0u) {
+      device->destroy_resource_view(rtv);
+    }
+  }
+  if (data->final_texture_sampler.handle != 0u) {
+    device->destroy_sampler(data->final_texture_sampler);
+  }
+  if (data->final_texture_view.handle != 0u) {
+    device->destroy_resource_view(data->final_texture_view);
+  }
+  if (data->final_texture.handle != 0u) {
+    device->destroy_resource(data->final_texture);
+  }
+  swapchain->destroy_private_data<SwapchainData>();
+}
+
+void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  // Composition surfaces and ImGui tool windows do not contain the FFXIV scene.
+  if (renodx::mods::swapchain::IsAuxiliaryWindow(swapchain->get_hwnd())) return;
+  if (swapchain->get_private_data<SwapchainData>() != nullptr) return;
+
+  const auto buffer_count = swapchain->get_back_buffer_count();
+  if (buffer_count == 0) return;
+  auto device = swapchain->get_device();
+  auto* data = swapchain->create_private_data<SwapchainData>();
+  data->swapchain_rtvs.reserve(buffer_count);
+
+  for (uint32_t i = 0; i < buffer_count; ++i) {
     auto back_buffer_resource = swapchain->get_back_buffer(i);
     auto back_buffer_desc = device->get_resource_desc(back_buffer_resource);
-    auto desc = reshade::api::resource_view_desc(reshade::api::resource_view_type::texture_2d, reshade::api::format_to_default_typed(back_buffer_desc.texture.format), 0, 1, 0, 1);
-    device->create_resource_view(back_buffer_resource, reshade::api::resource_usage::render_target, desc, &data->swapchain_rtvs.emplace_back());
+    const reshade::api::resource_view_desc desc(
+        reshade::api::resource_view_type::texture_2d,
+        reshade::api::format_to_default_typed(back_buffer_desc.texture.format), 0, 1, 0, 1);
+    if (!device->create_resource_view(back_buffer_resource, reshade::api::resource_usage::render_target,
+                                      desc, &data->swapchain_rtvs.emplace_back())) {
+      OnDestroySwapchain(swapchain, resize);
+      return;
+    }
   }
 
   // create copy target
@@ -428,33 +471,30 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
     desc.heap = reshade::api::memory_heap::gpu_only;
     desc.usage = reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::shader_resource;
     desc.flags = reshade::api::resource_flags::none;
-    device->create_resource(desc, nullptr, reshade::api::resource_usage::shader_resource, &data->final_texture);
-    device->create_resource_view(data->final_texture, reshade::api::resource_usage::shader_resource, reshade::api::resource_view_desc(reshade::api::format_to_default_typed(desc.texture.format)), &data->final_texture_view);
-    device->create_sampler({}, &data->final_texture_sampler);
+    if (!device->create_resource(desc, nullptr, reshade::api::resource_usage::shader_resource, &data->final_texture)
+        || !device->create_resource_view(
+            data->final_texture,
+            reshade::api::resource_usage::shader_resource,
+            reshade::api::resource_view_desc(reshade::api::format_to_default_typed(desc.texture.format)),
+            &data->final_texture_view)
+        || !device->create_sampler({}, &data->final_texture_sampler)) {
+      OnDestroySwapchain(swapchain, resize);
+    }
   }
-}
-
-void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
-  auto device = swapchain->get_device();
-  auto* data = device->get_private_data<DeviceData>();
-
-  for (const auto& rtv : data->swapchain_rtvs) {
-    device->destroy_resource_view(rtv);
-  }
-
-  data->swapchain_rtvs.clear();
-
-  device->destroy_sampler(data->final_texture_sampler);
-  device->destroy_resource_view(data->final_texture_view);
-  device->destroy_resource(data->final_texture);
 }
 
 // more or less the same as what reshade does to render its techniques
 void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect, uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects) {
+  auto* data = swapchain->get_private_data<SwapchainData>();
+  if (data == nullptr) return;
+  const auto back_buffer_index = swapchain->get_current_back_buffer_index();
+  if (back_buffer_index >= data->swapchain_rtvs.size()) return;
+
   auto device = queue->get_device();
   auto cmd_list = queue->get_immediate_command_list();
 
-  auto* data = device->get_private_data<DeviceData>();
+  auto* device_data = device->get_private_data<DeviceData>();
+  if (device_data == nullptr || device_data->final_pipeline.handle == 0 || device_data->final_layout.handle == 0) return;
 
   auto back_buffer_resource = swapchain->get_current_back_buffer();
   auto back_buffer_desc = device->get_resource_desc(back_buffer_resource);
@@ -470,19 +510,19 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
     cmd_list->barrier(2, resources, state_new, state_old);
   }
 
-  cmd_list->bind_pipeline(reshade::api::pipeline_stage::all_graphics, data->final_pipeline);
+  cmd_list->bind_pipeline(reshade::api::pipeline_stage::all_graphics, device_data->final_pipeline);
 
   cmd_list->barrier(back_buffer_resource, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::render_target);
 
   reshade::api::render_pass_render_target_desc render_target = {};
-  render_target.view = data->swapchain_rtvs.at(swapchain->get_current_back_buffer_index());
+  render_target.view = data->swapchain_rtvs[back_buffer_index];
   cmd_list->begin_render_pass(1, &render_target, nullptr);
 
   cmd_list->push_descriptors(reshade::api::shader_stage::all_graphics, PIPELINE_LAYOUT, 0, reshade::api::descriptor_table_update{{}, 0, 0, 1, reshade::api::descriptor_type::texture_shader_resource_view, &data->final_texture_view});
   cmd_list->push_descriptors(reshade::api::shader_stage::all_graphics, PIPELINE_LAYOUT, 0, reshade::api::descriptor_table_update{{}, 0, 0, 1, reshade::api::descriptor_type::sampler, &data->final_texture_sampler});
 
   // push the renodx settings
-  cmd_list->push_constants(reshade::api::shader_stage::all_graphics, data->final_layout, 0, 0, sizeof(shader_injection) / 4, &shader_injection);
+  cmd_list->push_constants(reshade::api::shader_stage::all_graphics, device_data->final_layout, 0, 0, sizeof(shader_injection) / 4, &shader_injection);
 
   const reshade::api::viewport viewport = {
       0.0f, 0.0f,
@@ -495,9 +535,14 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
   cmd_list->end_render_pass();
 
   cmd_list->barrier(back_buffer_resource, reshade::api::resource_usage::render_target, reshade::api::resource_usage::shader_resource);
+  if (dalamud_overlay_active) {
+    dalamud::BeginPresent(cmd_list, swapchain, back_buffer_resource.handle, shader_injection.toneMapUINits);
+  }
 }
 
-void OnPresentStateReset(reshade::api::command_queue*, reshade::api::swapchain*, const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+void OnPresentStateReset(reshade::api::command_queue*, reshade::api::swapchain* swapchain, const reshade::api::rect*,
+                         const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+  if (active_output_mode < 0.5f && renodx::mods::swapchain::IsAuxiliaryWindow(swapchain->get_hwnd())) return;
   track_next_copy = false;
   shader_injection.copyTracker = 0;
 }
@@ -516,6 +561,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       shader_injection.swapChainOutputPreset = use_hdr10 ? 1.f : 2.f;
 
       renodx::mods::swapchain::SetUseHDR10(use_hdr10);
+      // FFXIV presents to a game HWND. Let detached overlay surfaces keep their own DXGI flags.
+      renodx::mods::swapchain::ignore_auxiliary_windows = !use_hdr10;
       if (use_hdr10) {
         renodx::mods::swapchain::use_resource_cloning = true;
         renodx::mods::swapchain::swapchain_proxy_compatibility_mode = false;
@@ -538,6 +585,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       });
 
       if (!use_hdr10) {
+        dalamud_overlay_active = dalamud::Use(fdw_reason);
         reshade::register_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
         reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
@@ -550,6 +598,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     }
     case DLL_PROCESS_DETACH:
       if (active_output_mode < 0.5f) {
+        if (dalamud_overlay_active) {
+          dalamud::Use(fdw_reason);
+        }
         reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
         reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
         reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);

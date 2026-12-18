@@ -39,6 +39,7 @@
 #include "../utils/format.hpp"
 #include "../utils/mutex.hpp"
 #include "../utils/pipeline.hpp"
+#include "../utils/platform.hpp"
 #include "../utils/resource.hpp"
 #include "../utils/resource_upgrade.hpp"
 #include "../utils/state.hpp"
@@ -128,6 +129,8 @@ static bool& use_auto_cloning = utils::resource::upgrade::use_auto_cloning;
 static bool prevent_multiple_flip_swapchains_per_window = true;
 
 static bool bypass_dummy_windows = true;
+// Skip composition surfaces and tool windows before they can change the scene swapchain's resize or proxy state.
+static bool ignore_auxiliary_windows = false;
 [[deprecated("Use use_auto_cloning instead")]]
 static bool& use_auto_upgrade = utils::resource::upgrade::use_auto_cloning;
 static std::unordered_set<std::string> ignored_window_class_names = {};
@@ -499,6 +502,10 @@ inline void OnInitCommandList(reshade::api::command_list* cmd_list) {
 static void OnDestroyCommandList(reshade::api::command_list* cmd_list) {
 }
 
+static bool IsAuxiliaryWindow(void* hwnd) {
+  return hwnd == nullptr || utils::platform::IsToolWindow(static_cast<HWND>(hwnd));
+}
+
 static bool ShouldModifySwapchain(HWND hwnd, reshade::api::device_api device_api) {
   if (!ignored_device_apis.empty()) {
     if (ignored_device_apis.contains(device_api)) {
@@ -566,6 +573,8 @@ static bool OnCreateSwapchain(reshade::api::device_api device_api, reshade::api:
 static bool OnCreateSwapchain(reshade::api::swapchain_desc& desc, void* hwnd) {
   reshade::api::device_api device_api = reshade::api::device_api::d3d11;
 #endif
+  if (ignore_auxiliary_windows && IsAuxiliaryWindow(hwnd)) return false;
+
   bool changed_color_space = false;
   bool resize = local_swapchain_resize;
   if (resize) {
@@ -793,6 +802,8 @@ static void OnPresentForResizeBuffer(
 }
 
 static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (ignore_auxiliary_windows && IsAuxiliaryWindow(swapchain->get_hwnd())) return;
+
   local_swapchain_resize = false;
 
   std::stringstream s;
@@ -935,6 +946,8 @@ static void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
 }
 
 static void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (ignore_auxiliary_windows && IsAuxiliaryWindow(swapchain->get_hwnd())) return;
+
   if (resize) {
     // Next CreateSwapchain/InitSwapchain will be from resize (not new swapchain)
     local_swapchain_resize = true;
@@ -1161,6 +1174,8 @@ inline bool OnCopyTextureRegion(
 }
 
 static bool OnSetFullscreenState(reshade::api::swapchain* swapchain, bool fullscreen, void* hmonitor) {
+  if (ignore_auxiliary_windows && IsAuxiliaryWindow(swapchain->get_hwnd())) return false;
+
   auto* device = swapchain->get_device();
   if (device == utils::device_proxy::proxy_device_reshade) return false;
 
@@ -1207,6 +1222,8 @@ inline void OnPresent(
     const reshade::api::rect* dest_rect,
     uint32_t dirty_rect_count,
     const reshade::api::rect* dirty_rects) {
+  if (ignore_auxiliary_windows && IsAuxiliaryWindow(swapchain->get_hwnd())) return;
+
   auto* device = swapchain->get_device();
   auto* data = renodx::utils::data::Get<DeviceData>(device);
   if (data == nullptr) return;
