@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 #include <deps/imgui/imgui.h>
@@ -21,8 +22,10 @@
 
 #include "../../mods/shader.hpp"
 #include "../../mods/swapchain.hpp"
+#include "../../utils/data.hpp"
 #include "../../utils/resource.hpp"
 #include "../../utils/settings.hpp"
+#include "../../utils/swapchain.hpp"
 #include "./dalamud_overlay.hpp"
 #include "./shared.h"
 
@@ -48,6 +51,7 @@ namespace dalamud = renodx::games::ffxiv::dalamud;
 
 renodx::utils::settings::Setting* output_mode_setting = nullptr;
 float active_output_mode = 0.f;
+float rest_hdr_compatibility = 0.f;
 bool dalamud_overlay_active = false;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
@@ -83,6 +87,17 @@ renodx::utils::settings::Settings settings = {
         .tint = 0xFF5F5F,
         .is_visible = []() { return output_mode_setting->GetValue() != active_output_mode; },
         .is_sticky = true,
+    },
+    new renodx::utils::settings::Setting{
+        .key = "restHdrCompatibility",
+        .binding = &rest_hdr_compatibility,
+        .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
+        .default_value = 0.f,
+        .label = "REST HDR Compatibility",
+        .section = "Tone Mapping",
+        .tooltip = "Run the ReShade fallback before the final scRGB conversion for consistent effect placement with REST's pre-UI group.",
+        .is_global = true,
+        .is_visible = []() { return active_output_mode < 0.5f; },
     },
     new renodx::utils::settings::Setting{
         .key = "toneMapType",
@@ -503,6 +518,27 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
 
   auto back_buffer_resource = swapchain->get_current_back_buffer();
   auto back_buffer_desc = device->get_resource_desc(back_buffer_resource);
+
+  if (rest_hdr_compatibility != 0.f) {
+    auto* runtime_data = renodx::utils::data::Get<renodx::utils::swapchain::DeviceData>(device);
+    reshade::api::effect_runtime* main_runtime = nullptr;
+    if (runtime_data != nullptr) {
+      const std::shared_lock lock(runtime_data->mutex);
+      for (auto* runtime : runtime_data->effect_runtimes) {
+        if (runtime->get_hwnd() == swapchain->get_hwnd()
+            && runtime->get_current_back_buffer() == back_buffer_resource) {
+          main_runtime = runtime;
+          break;
+        }
+      }
+    }
+    if (main_runtime != nullptr) {
+      // REST marks the runtime's effects as rendered before its pre-UI techniques.
+      // On HUD-free frames, run the fallback here in the same gamma-encoded buffer.
+      // ReShade's once-per-frame guard skips the call when REST already rendered.
+      main_runtime->render_effects(cmd_list, data->swapchain_rtvs[back_buffer_index], data->swapchain_rtvs[back_buffer_index]);
+    }
+  }
 
   // copy backbuffer
   {
