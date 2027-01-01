@@ -532,6 +532,19 @@ reshade::api::effect_runtime* FindMainRuntime(reshade::api::command_list* cmd_li
   return nullptr;
 }
 
+void SubmitCleanCapture(reshade::api::command_list* cmd_list, reshade::api::resource scene, void* window) {
+  // The optional capture driver owns the OBS transport and its GPU resources.
+  const auto module = GetModuleHandleW(L"ffxiv-obs-clean-capture.addon64");
+  if (module == nullptr) return;
+  using SubmitScene = void(WINAPI*)(ID3D11DeviceContext*, ID3D11Resource*, HWND, float, BOOL);
+  const auto submit = reinterpret_cast<SubmitScene>(GetProcAddress(module, "FFXIVSubmitCleanSceneV1"));
+  if (submit != nullptr) {
+    submit(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),
+           reinterpret_cast<ID3D11Resource*>(scene.handle), static_cast<HWND>(window),
+           shader_injection.toneMapUINits, shader_injection.toneMapType == 0.f);
+  }
+}
+
 bool OnBeforeUiDraw(reshade::api::command_list* cmd_list) {
   // Keep the original HUD shader and execute the effects before its draw.
   if (reshade_before_ui == 0.f) return false;
@@ -560,6 +573,7 @@ bool OnBeforeUiDraw(reshade::api::command_list* cmd_list) {
   }
   // The runtime captures/restores D3D11 state and renders at most once per frame.
   main_runtime->render_effects(cmd_list, rtv, rtv);
+  SubmitCleanCapture(cmd_list, resource, main_runtime->get_hwnd());
   return false;
 }
 
@@ -590,6 +604,10 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
         device_data->logged_post_ui = true;
       }
       main_runtime->render_effects(cmd_list, data->swapchain_rtvs[back_buffer_index], data->swapchain_rtvs[back_buffer_index]);
+      if (reshade_before_ui != 0.f) {
+        // A HUD-free frame can still be submitted to the clean capture driver.
+        SubmitCleanCapture(cmd_list, back_buffer_resource, swapchain->get_hwnd());
+      }
     }
   }
   if (device_data->ui_effects_buffer == back_buffer_resource) device_data->ui_effects_buffer = {};
