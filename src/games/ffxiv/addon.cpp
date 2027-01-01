@@ -51,7 +51,7 @@ namespace dalamud = renodx::games::ffxiv::dalamud;
 
 renodx::utils::settings::Setting* output_mode_setting = nullptr;
 float active_output_mode = 0.f;
-float rest_hdr_compatibility = 0.f;
+float reshade_before_ui = 0.f;
 bool dalamud_overlay_active = false;
 
 renodx::mods::shader::CustomShaders custom_shaders = {
@@ -89,13 +89,13 @@ renodx::utils::settings::Settings settings = {
         .is_sticky = true,
     },
     new renodx::utils::settings::Setting{
-        .key = "restHdrCompatibility",
-        .binding = &rest_hdr_compatibility,
+        .key = "reshadeBeforeUi",
+        .binding = &reshade_before_ui,
         .value_type = renodx::utils::settings::SettingValueType::BOOLEAN,
         .default_value = 0.f,
-        .label = "REST HDR Compatibility",
+        .label = "ReShade Before UI",
         .section = "Tone Mapping",
-        .tooltip = "Run the ReShade fallback before the final scRGB conversion for consistent effect placement with REST's pre-UI group.",
+        .tooltip = "Apply ReShade effects to the scene before drawing the game UI.",
         .is_global = true,
         .is_visible = []() { return active_output_mode < 0.5f; },
     },
@@ -338,9 +338,12 @@ void OnPresetOff() {
 extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Final Fantasy XIV Online";
 
-struct __declspec(uuid("EA2154A9-7F5E-4AFF-8B68-87E1DDC7FE86")) DeviceData {
+struct __declspec(uuid("60D3CA3B-45F0-484C-BA37-A90B8558B5C9")) DeviceData {
   reshade::api::pipeline final_pipeline = {};
   reshade::api::pipeline_layout final_layout = {};
+  reshade::api::resource ui_effects_buffer = {};
+  bool logged_pre_ui = false;
+  bool logged_post_ui = false;
 };
 
 struct __declspec(uuid("3EC2A492-53CA-4B58-AEBE-42AB55649A06")) SwapchainData {
@@ -353,6 +356,7 @@ struct __declspec(uuid("3EC2A492-53CA-4B58-AEBE-42AB55649A06")) SwapchainData {
 constexpr reshade::api::pipeline_layout PIPELINE_LAYOUT{0};
 
 void OnInitDevice(reshade::api::device* device) {
+  if (device->get_api() != reshade::api::device_api::d3d11) return;
   auto* data = device->create_private_data<DeviceData>();
 
   // create pipeline
@@ -420,7 +424,9 @@ void OnInitDevice(reshade::api::device* device) {
 }
 
 void OnDestroyDevice(reshade::api::device* device) {
+  if (device->get_api() != reshade::api::device_api::d3d11) return;
   auto* data = device->get_private_data<DeviceData>();
+  if (data == nullptr) return;
 
   device->destroy_pipeline(data->final_pipeline);
   device->destroy_pipeline_layout(data->final_layout);
@@ -433,6 +439,9 @@ void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (data == nullptr) return;
 
   auto device = swapchain->get_device();
+  if (auto* device_data = device->get_private_data<DeviceData>()) {
+    device_data->ui_effects_buffer = {};
+  }
   for (const auto& rtv : data->swapchain_rtvs) {
     if (rtv.handle != 0u) {
       device->destroy_resource_view(rtv);
@@ -451,6 +460,7 @@ void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
 }
 
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (swapchain->get_device()->get_api() != reshade::api::device_api::d3d11) return;
   // Composition surfaces and ImGui tool windows do not contain the FFXIV scene.
   if (renodx::mods::swapchain::IsAuxiliaryWindow(swapchain->get_hwnd())) return;
   if (swapchain->get_private_data<SwapchainData>() != nullptr) return;
@@ -503,6 +513,58 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   }
 }
 
+namespace {
+
+reshade::api::effect_runtime* FindMainRuntime(reshade::api::command_list* cmd_list,
+                                             reshade::api::resource scene, void* window = nullptr) {
+  auto* runtime_data = renodx::utils::data::Get<renodx::utils::swapchain::DeviceData>(cmd_list->get_device());
+  if (runtime_data == nullptr) return nullptr;
+  const std::shared_lock lock(runtime_data->mutex);
+  for (auto* runtime : runtime_data->effect_runtimes) {
+    auto* runtime_window = runtime->get_hwnd();
+    if ((window == nullptr || runtime_window == window)
+        && !renodx::mods::swapchain::IsAuxiliaryWindow(runtime_window)
+        && runtime->get_current_back_buffer() == scene
+        && runtime->get_command_queue()->get_immediate_command_list() == cmd_list) {
+      return runtime;
+    }
+  }
+  return nullptr;
+}
+
+bool OnBeforeUiDraw(reshade::api::command_list* cmd_list) {
+  // Keep the original HUD shader and execute the effects before its draw.
+  if (reshade_before_ui == 0.f) return false;
+  auto* device = cmd_list->get_device();
+  if (device->get_api() != reshade::api::device_api::d3d11) return false;
+  auto* device_data = device->get_private_data<DeviceData>();
+  if (device_data == nullptr || device_data->ui_effects_buffer.handle != 0u) return false;
+
+  auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
+  // Use the actually bound target, since other add-ons can change it without a bind event.
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+  context->OMGetRenderTargets(1, &target, nullptr);
+  if (!target) return false;
+  const reshade::api::resource_view rtv{reinterpret_cast<uint64_t>(target.Get())};
+  const auto resource = device->get_resource_from_view(rtv);
+  if (!resource.handle) return false;
+
+  auto* main_runtime = FindMainRuntime(cmd_list, resource);
+  if (main_runtime == nullptr) return false;
+
+  device_data->ui_effects_buffer = resource;
+  if (!device_data->logged_pre_ui) {
+    reshade::log::message(reshade::log::level::info, "FFXIV: rendering ReShade effects before the game UI");
+    device_data->logged_pre_ui = true;
+  }
+  // The runtime captures/restores D3D11 state and renders at most once per frame.
+  main_runtime->render_effects(cmd_list, rtv, rtv);
+  return false;
+}
+
+}  // namespace
+
 // more or less the same as what reshade does to render its techniques
 void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect, uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects) {
   auto* data = swapchain->get_private_data<SwapchainData>();
@@ -519,26 +581,18 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
   auto back_buffer_resource = swapchain->get_current_back_buffer();
   auto back_buffer_desc = device->get_resource_desc(back_buffer_resource);
 
-  if (rest_hdr_compatibility != 0.f) {
-    auto* runtime_data = renodx::utils::data::Get<renodx::utils::swapchain::DeviceData>(device);
-    reshade::api::effect_runtime* main_runtime = nullptr;
-    if (runtime_data != nullptr) {
-      const std::shared_lock lock(runtime_data->mutex);
-      for (auto* runtime : runtime_data->effect_runtimes) {
-        if (runtime->get_hwnd() == swapchain->get_hwnd()
-            && runtime->get_current_back_buffer() == back_buffer_resource) {
-          main_runtime = runtime;
-          break;
-        }
+  if (device_data->ui_effects_buffer != back_buffer_resource) {
+    // Both UI placement modes use the same scene encoding. With UI exclusion
+    // disabled, render after the HUD but before the final scRGB conversion.
+    if (auto* main_runtime = FindMainRuntime(cmd_list, back_buffer_resource, swapchain->get_hwnd())) {
+      if (reshade_before_ui == 0.f && !device_data->logged_post_ui) {
+        reshade::log::message(reshade::log::level::info, "FFXIV: rendering ReShade effects after game UI before scRGB conversion");
+        device_data->logged_post_ui = true;
       }
-    }
-    if (main_runtime != nullptr) {
-      // REST marks the runtime's effects as rendered before its pre-UI techniques.
-      // On HUD-free frames, run the fallback here in the same gamma-encoded buffer.
-      // ReShade's once-per-frame guard skips the call when REST already rendered.
       main_runtime->render_effects(cmd_list, data->swapchain_rtvs[back_buffer_index], data->swapchain_rtvs[back_buffer_index]);
     }
   }
+  if (device_data->ui_effects_buffer == back_buffer_resource) device_data->ui_effects_buffer = {};
 
   // copy backbuffer
   {
@@ -666,6 +720,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         renodx::mods::swapchain::swap_chain_proxy_pixel_shader = __final_pixel_shader;
       }
       renodx::mods::swapchain::Use(fdw_reason, use_hdr10 ? &shader_injection : nullptr);
+      if (!use_hdr10) {
+        // FFXIV's native HUD pixel shader permutations, observed in the pre-UI group.
+        for (const uint32_t hash : {0xE66DAE4Eu, 0xF2F6BDE8u, 0xB0D428D9u, 0x6CA9BB69u, 0xE00FBAFDu}) {
+          custom_shaders.emplace(hash, renodx::mods::shader::CreateCallbackShader(hash, {}, OnBeforeUiDraw));
+        }
+      }
       renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
 
       renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
